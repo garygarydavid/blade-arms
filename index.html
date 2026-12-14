@@ -1,0 +1,715 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Blade Arms</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+  html, body { margin: 0; height: 100%; background: #0b0b10; overflow: hidden; font-family: Georgia, "Times New Roman", serif; color: #f3e9d2; }
+  canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+  #overlay { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; background: radial-gradient(ellipse at center, rgba(30,20,10,.85), rgba(5,5,10,.95)); z-index: 2; }
+  #overlay.hidden { display: none; }
+  h1 { font-size: 72px; margin: 0 0 12px; letter-spacing: 6px; color: #e8c56a; text-shadow: 0 5px 0 #5a3d0a, 0 0 30px rgba(232,197,106,.35); }
+  p { font-size: 20px; max-width: 660px; line-height: 1.55; margin: 6px 24px; }
+  button { font: inherit; font-size: 26px; padding: 14px 44px; background: #e8c56a; color: #2a1a00; border: 0; border-radius: 6px; cursor: pointer; margin-top: 22px; box-shadow: 0 5px 0 #7a5410; }
+  button:active { transform: translateY(3px); box-shadow: 0 2px 0 #7a5410; }
+  button:disabled { opacity: .5; cursor: wait; }
+  #status { opacity: .9; font-size: 17px; margin-top: 16px; min-height: 22px; max-width: 700px; line-height: 1.5; }
+  #status.err { color: #ffb08f; }
+</style>
+</head>
+<body>
+<video id="video" playsinline muted style="display:none"></video>
+<canvas id="c"></canvas>
+<div id="overlay">
+  <h1>BLADE ARMS</h1>
+  <p>Stand back so the camera sees your head, shoulders, elbows and hands. Your forearms become swords and you become a knight.</p>
+  <p>Swing fast to cut down the knight swarm before they reach you. Slow waving does nothing.</p>
+  <button id="start">Start camera</button>
+  <a href="#" id="mouseplay" style="display:none;color:#c8b88f;margin-top:14px;font-size:16px">No camera? Play with the mouse</a>
+  <div id="status"></div>
+</div>
+
+<script type="module">
+import { PoseLandmarker, FilesetResolver } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
+
+const MODEL = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task";
+const WASM  = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm";
+
+const video = document.getElementById("video");
+const cv = document.getElementById("c");
+const ctx = cv.getContext("2d");
+const overlay = document.getElementById("overlay");
+const startBtn = document.getElementById("start");
+const statusEl = document.getElementById("status");
+
+// ---------- helpers ----------
+const rand = (a, b) => a + Math.random() * (b - a);
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const lerp = (a, b, t) => a + (b - a) * t;
+function segDist(px, py, ax, ay, bx, by) {
+  const dx = bx - ax, dy = by - ay, l2 = dx * dx + dy * dy || 1;
+  const t = clamp(((px - ax) * dx + (py - ay) * dy) / l2, 0, 1);
+  return Math.hypot(ax + dx * t - px, ay + dy * t - py);
+}
+
+let W = 0, H = 0;
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  W = innerWidth; H = innerHeight;
+  cv.width = W * dpr; cv.height = H * dpr;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+addEventListener("resize", resize); resize();
+
+// ---------- audio ----------
+let actx = null;
+function initAudio() {
+  if (!actx) actx = new (window.AudioContext || window.webkitAudioContext)();
+  if (actx.state === "suspended") actx.resume();
+}
+function noiseSrc(dur) {
+  const b = actx.createBuffer(1, Math.floor(actx.sampleRate * dur), actx.sampleRate);
+  const d = b.getChannelData(0);
+  for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+  const s = actx.createBufferSource(); s.buffer = b; return s;
+}
+function clang(big) {
+  if (!actx) return;
+  const t = actx.currentTime, g = actx.createGain();
+  g.connect(actx.destination);
+  g.gain.setValueAtTime(big ? 0.32 : 0.2, t);
+  g.gain.exponentialRampToValueAtTime(0.001, t + (big ? 0.7 : 0.4));
+  [1, 2.76, 5.4].forEach((m, i) => {
+    const o = actx.createOscillator(), og = actx.createGain();
+    o.type = "triangle"; o.frequency.value = (big ? 480 : 820) * m * rand(0.97, 1.03);
+    og.gain.value = 0.5 / (i + 1); o.connect(og); og.connect(g); o.start(t); o.stop(t + 0.7);
+  });
+  const n = noiseSrc(0.08), f = actx.createBiquadFilter();
+  f.type = "highpass"; f.frequency.value = 2500; n.connect(f); f.connect(g); n.start(t);
+}
+function hurtSnd() {
+  if (!actx) return;
+  const t = actx.currentTime, o = actx.createOscillator(), g = actx.createGain();
+  o.type = "sawtooth"; o.frequency.setValueAtTime(170, t); o.frequency.exponentialRampToValueAtTime(45, t + 0.3);
+  g.gain.setValueAtTime(0.22, t); g.gain.exponentialRampToValueAtTime(0.001, t + 0.35);
+  o.connect(g); g.connect(actx.destination); o.start(t); o.stop(t + 0.4);
+}
+function whooshSnd(strength) {
+  if (!actx) return;
+  const t = actx.currentTime, n = noiseSrc(0.25), f = actx.createBiquadFilter(), g = actx.createGain();
+  f.type = "bandpass"; f.Q.value = 1.2;
+  f.frequency.setValueAtTime(400, t); f.frequency.exponentialRampToValueAtTime(2200, t + 0.2);
+  g.gain.setValueAtTime(0.0001, t); g.gain.linearRampToValueAtTime(0.12 * strength, t + 0.05);
+  g.gain.exponentialRampToValueAtTime(0.001, t + 0.24);
+  n.connect(f); f.connect(g); g.connect(actx.destination); n.start(t);
+}
+
+// ---------- camera + pose ----------
+let landmarker = null;
+async function loadModel() {
+  const fs = await FilesetResolver.forVisionTasks(WASM);
+  const opts = (delegate) => ({
+    baseOptions: { modelAssetPath: MODEL, delegate },
+    runningMode: "VIDEO", numPoses: 1,
+    minPoseDetectionConfidence: 0.5, minPosePresenceConfidence: 0.5, minTrackingConfidence: 0.5,
+  });
+  try { landmarker = await PoseLandmarker.createFromOptions(fs, opts("GPU")); }
+  catch (e) { console.warn("GPU delegate failed, using CPU", e); landmarker = await PoseLandmarker.createFromOptions(fs, opts("CPU")); }
+}
+async function startCamera() {
+  const stream = await navigator.mediaDevices.getUserMedia({
+    video: { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: "user" }, audio: false,
+  });
+  video.srcObject = stream;
+  await video.play();
+}
+function coverMap() {
+  const vw = video.videoWidth || 1280, vh = video.videoHeight || 720;
+  const s = Math.max(W / vw, H / vh), dw = vw * s, dh = vh * s;
+  return { ox: (W - dw) / 2, oy: (H - dh) / 2, dw, dh };
+}
+
+const sm = [];          // smoothed landmarks in screen px (mirrored)
+let poseSeenAt = -1e9, hasPose = false;
+const vis = (i) => hasPose && sm[i] && sm[i].v > 0.45;
+
+function updatePose(res, now) {
+  const lm = res && res.landmarks && res.landmarks[0];
+  if (!lm) return false;
+  const m = coverMap();
+  for (let i = 0; i < lm.length; i++) {
+    const x = W - (m.ox + lm[i].x * m.dw), y = m.oy + lm[i].y * m.dh;
+    const v = lm[i].visibility ?? 1;
+    if (!sm[i] || !hasPose) sm[i] = { x, y, v };
+    else { sm[i].x += (x - sm[i].x) * 0.65; sm[i].y += (y - sm[i].y) * 0.65; sm[i].v = v; }
+  }
+  poseSeenAt = now; hasPose = true;
+  return true;
+}
+
+// ---------- swords ----------
+const ARMS = [{ s: 11, e: 13, w: 15 }, { s: 12, e: 14, w: 16 }];
+const swords = [{ active: false, trail: [], speed: 0, lastWhoosh: 0 }, { active: false, trail: [], speed: 0, lastWhoosh: 0 }];
+
+function updateSwords(dt, now) {
+  ARMS.forEach((a, i) => {
+    const sw = swords[i];
+    if (!vis(a.e) || !vis(a.w)) { sw.active = false; sw.trail.length = 0; sw.speed = 0; return; }
+    const E = sm[a.e], Wr = sm[a.w];
+    let dx = Wr.x - E.x, dy = Wr.y - E.y;
+    const L = Math.hypot(dx, dy) || 1; dx /= L; dy /= L;
+    const len = clamp(L * 2.6, H * 0.22, H * 0.55);
+    setSword(sw, Wr.x + dx * L * 0.12, Wr.y + dy * L * 0.12, dx, dy, len, dt, now);
+  });
+}
+
+function setSword(sw, bx, by, dx, dy, len, dt, now) {
+    const tx = bx + dx * len, ty = by + dy * len;
+    if (sw.active) { sw.pbx = sw.bx; sw.pby = sw.by; sw.ptx = sw.tx; sw.pty = sw.ty; }
+    else { sw.pbx = bx; sw.pby = by; sw.ptx = tx; sw.pty = ty; }
+    Object.assign(sw, { bx, by, tx, ty, dx, dy, len });
+    const sp = Math.hypot(tx - sw.ptx, ty - sw.pty) / Math.max(dt, 1 / 120);
+    sw.speed = sw.active ? sw.speed * 0.4 + sp * 0.6 : 0;
+    sw.active = true;
+    sw.trail.push({ mx: lerp(bx, tx, 0.3), my: lerp(by, ty, 0.3), tx, ty, t: now });
+    while (sw.trail.length && now - sw.trail[0].t > 160) sw.trail.shift();
+    if (sw.speed > H * 1.6 && now - sw.lastWhoosh > 300) { whooshSnd(clamp(sw.speed / (H * 3), 0.4, 1)); sw.lastWhoosh = now; }
+}
+
+// mouse fallback: one sword from your chest to the cursor
+let mouseMode = false;
+const mouse = { x: 0, y: 0 };
+addEventListener("mousemove", (e) => { mouse.x = e.clientX; mouse.y = e.clientY; });
+function updateMouseSword(dt, now) {
+  let dx = mouse.x - player.x, dy = mouse.y - player.y;
+  const L = Math.hypot(dx, dy) || 1; dx /= L; dy /= L;
+  const len = H * 0.38;
+  setSword(swords[0], mouse.x - dx * len * 0.6, mouse.y - dy * len * 0.6, dx, dy, len, dt, now);
+}
+
+// ---------- game state ----------
+let state = "menu"; // menu | ready | play | over
+const player = { x: 0, y: 0, r: 100, hp: 10, maxHp: 10, hurt: 0 };
+let knights = [], debris = [], sparks = [], popups = [];
+let score = 0, best = +(localStorage.getItem("bladearms_best") || 0);
+let wave = 0, toSpawn = 0, spawnT = 0, banner = null;
+let combo = 0, lastKill = -1e9, shake = 0, handsT = 0;
+const TABARDS = ["#8b1e1e", "#1e3f8b", "#2d6b2d", "#6b2d6b", "#8b5a1e"];
+
+function startGame() {
+  knights = []; debris = []; sparks = []; popups = [];
+  score = 0; wave = 0; combo = 0; player.hp = player.maxHp; player.hurt = 0;
+  state = "play"; nextWave();
+}
+function nextWave() {
+  wave++; toSpawn = 3 + wave * 3; spawnT = 1.8;
+  banner = { text: "WAVE " + wave, t: 2.2 };
+}
+function spawnKnight() {
+  const heavy = Math.random() < clamp((wave - 2) * 0.12, 0, 0.5);
+  const r = H * 0.06 * rand(0.9, 1.15) * (heavy ? 1.3 : 1);
+  const side = Math.floor(Math.random() * 3);
+  let x, y;
+  if (side === 0) { x = -r * 2; y = rand(H * 0.25, H * 0.95); }
+  else if (side === 1) { x = W + r * 2; y = rand(H * 0.25, H * 0.95); }
+  else { x = rand(W * 0.05, W * 0.95); y = -r * 2.5; }
+  knights.push({
+    x, y, r, heavy, hp: heavy ? 3 : 1, maxHp: heavy ? 3 : 1,
+    speed: H * (0.07 + wave * 0.011) * rand(0.85, 1.2) * (heavy ? 0.7 : 1),
+    vx: 0, vy: 0, inv: 0, flash: 0, stun: 0, walk: rand(0, 6), face: 1,
+    wind: 0, windT: heavy ? 0.9 : 0.7, cool: 1.1,
+    color: heavy ? "#2a2a2a" : TABARDS[Math.floor(Math.random() * TABARDS.length)],
+  });
+}
+
+function updatePlayerBody() {
+  if (vis(11) && vis(12)) {
+    const LS = sm[11], RS = sm[12];
+    const sw = Math.hypot(LS.x - RS.x, LS.y - RS.y);
+    const sy = (LS.y + RS.y) / 2;
+    const hy = (vis(23) && vis(24)) ? (sm[23].y + sm[24].y) / 2 : sy + sw * 1.3;
+    player.x = (LS.x + RS.x) / 2; player.y = (sy + hy) / 2;
+    player.r = Math.max(sw * 0.75, H * 0.08);
+  } else if (!hasPose) {
+    player.x = W / 2; player.y = H * 0.6; player.r = H * 0.12;
+  }
+}
+
+function hurtPlayer(k) {
+  player.hp--; player.hurt = 0.5; shake = Math.max(shake, 14); hurtSnd();
+  const dx = k.x - player.x, dy = k.y - player.y, d = Math.hypot(dx, dy) || 1;
+  k.vx += dx / d * H * 0.6; k.vy += dy / d * H * 0.6; k.stun = 0.4;
+  if (player.hp <= 0) {
+    state = "over";
+    if (score > best) { best = score; localStorage.setItem("bladearms_best", best); }
+  }
+}
+
+function hitKnight(k, sw) {
+  let nx = sw.tx - sw.ptx, ny = sw.ty - sw.pty;
+  const nl = Math.hypot(nx, ny) || 1; nx /= nl; ny /= nl;
+  k.hp--; k.inv = 0.3; k.flash = 0.12; k.stun = 0.4; k.wind = 0;
+  k.vx += nx * H * 1.1; k.vy += ny * H * 1.1;
+  for (let i = 0; i < 18; i++) {
+    const a = Math.atan2(ny, nx) + rand(-1.1, 1.1), s = rand(H * 0.4, H * 1.4);
+    sparks.push({ x: k.x, y: k.y - k.r * 0.2, vx: Math.cos(a) * s, vy: Math.sin(a) * s, life: rand(0.2, 0.45), max: 0.45 });
+  }
+  shake = Math.max(shake, k.hp <= 0 ? 9 : 5);
+  clang(k.heavy);
+  if (k.hp <= 0) killKnight(k, nx, ny);
+}
+
+function killKnight(k, nx, ny) {
+  k.dead = true;
+  const now = performance.now();
+  combo = (now - lastKill < 1500) ? combo + 1 : 1; lastKill = now;
+  const pts = (k.heavy ? 250 : 100) * combo;
+  score += pts;
+  popups.push({ x: k.x, y: k.y - k.r * 1.4, text: "+" + pts + (combo > 1 ? "  x" + combo : ""), t: 1 });
+  const parts = [
+    { type: "helm", w: k.r * 0.7, h: k.r * 0.7, color: "#aeb6c0" },
+    { type: "body", w: k.r, h: k.r * 0.85, color: k.color },
+    { type: "shield", w: k.r * 0.55, h: k.r * 0.75, color: k.heavy ? "#b8902e" : "#6e4a26" },
+    { type: "blade", w: k.r * 0.12, h: k.r * 1.1, color: "#d6dce4" },
+  ];
+  for (const p of parts) {
+    debris.push({
+      ...p, x: k.x + rand(-k.r, k.r) * 0.3, y: k.y + rand(-k.r, k.r) * 0.3,
+      vx: nx * H * rand(0.5, 1.2) + rand(-1, 1) * H * 0.3, vy: ny * H * rand(0.5, 1.2) - H * rand(0.4, 0.9),
+      rot: rand(0, 6), vr: rand(-12, 12), life: 1.6,
+    });
+  }
+}
+
+function swordHits(sw) {
+  if (sw.speed < H * 1.3) return;
+  for (const k of knights) {
+    if (k.dead || k.inv > 0) continue;
+    for (let s = 0; s <= 5; s++) {
+      const t = s / 5;
+      const bx = lerp(sw.pbx, sw.bx, t), by = lerp(sw.pby, sw.by, t);
+      const tx = lerp(sw.ptx, sw.tx, t), ty = lerp(sw.pty, sw.ty, t);
+      if (segDist(k.x, k.y - k.r * 0.2, bx, by, tx, ty) < k.r * 0.95) { hitKnight(k, sw); break; }
+    }
+  }
+}
+
+function updateGame(dt) {
+  // spawning / waves
+  spawnT -= dt;
+  if (toSpawn > 0 && spawnT <= 0) {
+    spawnKnight(); toSpawn--;
+    spawnT = Math.max(0.3, 1.6 - wave * 0.12) * rand(0.6, 1.2);
+  }
+  if (toSpawn === 0 && knights.length === 0) {
+    player.hp = Math.min(player.maxHp, player.hp + 2);
+    nextWave();
+  }
+  // knights
+  for (const k of knights) {
+    if (k.dead) continue;
+    k.inv -= dt; k.flash -= dt; k.stun -= dt;
+    k.x += k.vx * dt; k.y += k.vy * dt;
+    const damp = Math.pow(0.015, dt); k.vx *= damp; k.vy *= damp;
+    const dx = player.x - k.x, dy = player.y - k.y, d = Math.hypot(dx, dy) || 1;
+    if (Math.abs(dx) > 4) k.face = dx >= 0 ? 1 : -1;
+    const reach = player.r + k.r * 0.8;
+    if (k.stun > 0) continue;
+    if (d > reach) {
+      let mx = dx / d, my = dy / d;
+      for (const o of knights) {
+        if (o === k || o.dead) continue;
+        const ox = k.x - o.x, oy = k.y - o.y, od = Math.hypot(ox, oy), min = (k.r + o.r) * 0.95;
+        if (od > 0 && od < min) { const p = (min - od) / min * 1.6; mx += ox / od * p; my += oy / od * p; }
+      }
+      const ml = Math.hypot(mx, my) || 1;
+      k.x += mx / ml * k.speed * dt; k.y += my / ml * k.speed * dt;
+      k.walk += dt * 11; if (k.wind > 0) k.wind = 0;
+    } else {
+      k.wind += dt;
+      if (k.wind >= k.windT) { k.wind = -k.cool; hurtPlayer(k); if (state !== "play") return; }
+    }
+  }
+  knights = knights.filter(k => !k.dead);
+}
+
+function updateFx(dt) {
+  for (const p of sparks) { p.x += p.vx * dt; p.y += p.vy * dt; p.vy += H * 2 * dt; p.vx *= 0.94; p.life -= dt; }
+  sparks = sparks.filter(p => p.life > 0);
+  for (const d of debris) { d.x += d.vx * dt; d.y += d.vy * dt; d.vy += H * 2.4 * dt; d.rot += d.vr * dt; d.life -= dt; }
+  debris = debris.filter(d => d.life > 0 && d.y < H + 200);
+  for (const p of popups) { p.y -= H * 0.08 * dt; p.t -= dt; }
+  popups = popups.filter(p => p.t > 0);
+  if (banner) { banner.t -= dt; if (banner.t <= 0) banner = null; }
+  player.hurt = Math.max(0, player.hurt - dt);
+  shake = Math.max(0, shake - dt * 40);
+}
+
+function handsUpCheck(dt) {
+  const up = vis(0) && vis(15) && vis(16) && sm[15].y < sm[0].y && sm[16].y < sm[0].y;
+  if ((state === "ready" || state === "over") && up) {
+    handsT += dt;
+    if (handsT >= 1) { handsT = 0; startGame(); }
+  } else handsT = 0;
+}
+
+// ---------- drawing ----------
+function steel(x0, y0, x1, y1) {
+  const g = ctx.createLinearGradient(x0, y0, x1, y1);
+  g.addColorStop(0, "#4f5760"); g.addColorStop(0.42, "#dfe4ea");
+  g.addColorStop(0.55, "#9aa3ad"); g.addColorStop(1, "#353b42");
+  return g;
+}
+function rrect(x, y, w, h, r) { ctx.beginPath(); ctx.roundRect(x, y, w, h, r); }
+
+function drawPlayerArmor() {
+  if (!hasPose) return;
+  let sw = H * 0.2;
+  if (vis(11) && vis(12)) {
+    const LS = sm[11], RS = sm[12];
+    sw = Math.hypot(LS.x - RS.x, LS.y - RS.y);
+    const LH = vis(23) ? sm[23] : { x: LS.x, y: LS.y + sw * 1.3 };
+    const RH = vis(24) ? sm[24] : { x: RS.x, y: RS.y + sw * 1.3 };
+    const cx = (LS.x + RS.x) / 2;
+    // cape
+    ctx.fillStyle = "rgba(120,20,20,.85)";
+    ctx.beginPath();
+    ctx.moveTo(LS.x, LS.y); ctx.lineTo(RS.x, RS.y);
+    ctx.lineTo(RH.x + (RH.x - cx) * 0.5, RH.y + sw * 0.4); ctx.lineTo(LH.x + (LH.x - cx) * 0.5, LH.y + sw * 0.4);
+    ctx.closePath(); ctx.fill();
+    // breastplate
+    const inset = 0.12;
+    ctx.fillStyle = steel(Math.min(LS.x, RS.x), 0, Math.max(LS.x, RS.x), 0);
+    ctx.strokeStyle = "#22262b"; ctx.lineWidth = Math.max(2, sw * 0.02);
+    ctx.beginPath();
+    ctx.moveTo(LS.x, LS.y); ctx.lineTo(RS.x, RS.y);
+    ctx.lineTo(lerp(RH.x, LH.x, inset), RH.y); ctx.lineTo(lerp(LH.x, RH.x, inset), LH.y);
+    ctx.closePath(); ctx.fill(); ctx.stroke();
+    // ridge + emblem
+    ctx.beginPath(); ctx.moveTo(cx, (LS.y + RS.y) / 2); ctx.lineTo((LH.x + RH.x) / 2, (LH.y + RH.y) / 2); ctx.stroke();
+    const ey = lerp((LS.y + RS.y) / 2, (LH.y + RH.y) / 2, 0.35);
+    ctx.fillStyle = "#c9a13a";
+    ctx.beginPath(); ctx.moveTo(cx, ey - sw * 0.12); ctx.lineTo(cx + sw * 0.1, ey); ctx.lineTo(cx, ey + sw * 0.14); ctx.lineTo(cx - sw * 0.1, ey); ctx.closePath(); ctx.fill();
+  }
+  // arms
+  ctx.lineCap = "round";
+  for (const a of ARMS) {
+    if (vis(a.s) && vis(a.e)) {
+      const S = sm[a.s], E = sm[a.e];
+      ctx.strokeStyle = "#22262b"; ctx.lineWidth = sw * 0.22;
+      ctx.beginPath(); ctx.moveTo(S.x, S.y); ctx.lineTo(E.x, E.y); ctx.stroke();
+      ctx.strokeStyle = "#9aa3ad"; ctx.lineWidth = sw * 0.17;
+      ctx.beginPath(); ctx.moveTo(S.x, S.y); ctx.lineTo(E.x, E.y); ctx.stroke();
+      ctx.fillStyle = "#b9c1ca";
+      ctx.beginPath(); ctx.arc(E.x, E.y, sw * 0.1, 0, Math.PI * 2); ctx.fill();
+    }
+    if (vis(a.e) && vis(a.w)) {
+      const E = sm[a.e], Wr = sm[a.w];
+      ctx.strokeStyle = "#22262b"; ctx.lineWidth = sw * 0.19;
+      ctx.beginPath(); ctx.moveTo(E.x, E.y); ctx.lineTo(Wr.x, Wr.y); ctx.stroke();
+      ctx.strokeStyle = "#c3cad2"; ctx.lineWidth = sw * 0.14;
+      ctx.beginPath(); ctx.moveTo(E.x, E.y); ctx.lineTo(Wr.x, Wr.y); ctx.stroke();
+    }
+  }
+  for (const i of [11, 12]) {
+    if (!vis(i)) continue;
+    const S = sm[i];
+    ctx.fillStyle = steel(S.x - sw * 0.2, S.y - sw * 0.2, S.x + sw * 0.2, S.y + sw * 0.2);
+    ctx.strokeStyle = "#22262b"; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.ellipse(S.x, S.y - sw * 0.03, sw * 0.24, sw * 0.18, 0, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+  }
+  // helmet
+  if (vis(0)) {
+    const N = sm[0];
+    const size = (vis(7) && vis(8)) ? Math.hypot(sm[7].x - sm[8].x, sm[7].y - sm[8].y) * 1.55 : sw * 0.6;
+    const cx = N.x, cy = N.y - size * 0.12;
+    // plume
+    ctx.fillStyle = "#b31d1d";
+    ctx.beginPath();
+    ctx.moveTo(cx - size * 0.05, cy - size * 0.6);
+    ctx.quadraticCurveTo(cx + size * 0.1, cy - size * 1.25, cx + size * 0.7, cy - size * 0.95);
+    ctx.quadraticCurveTo(cx + size * 0.25, cy - size * 0.85, cx + size * 0.12, cy - size * 0.55);
+    ctx.closePath(); ctx.fill();
+    ctx.fillStyle = steel(cx - size / 2, 0, cx + size / 2, 0);
+    ctx.strokeStyle = "#22262b"; ctx.lineWidth = Math.max(2, size * 0.03);
+    rrect(cx - size / 2, cy - size * 0.62, size, size * 1.2, [size * 0.45, size * 0.45, size * 0.15, size * 0.15]);
+    ctx.fill(); ctx.stroke();
+    ctx.fillStyle = "#0d0f12";
+    rrect(cx - size * 0.38, cy - size * 0.12, size * 0.76, size * 0.11, size * 0.04); ctx.fill();
+    ctx.beginPath(); ctx.moveTo(cx, cy - size * 0.6); ctx.lineTo(cx, cy - size * 0.14); ctx.stroke();
+    for (let i = 0; i < 3; i++) for (let j = -2; j <= 2; j++) {
+      ctx.beginPath(); ctx.arc(cx + j * size * 0.09, cy + size * 0.18 + i * size * 0.09, size * 0.018, 0, Math.PI * 2); ctx.fill();
+    }
+  }
+}
+
+function drawSword(sw) {
+  const { bx, by, tx, ty, dx, dy, len } = sw;
+  const nx = -dy, ny = dx, w = len * 0.05;
+  const fast = sw.speed > H * 1.3;
+  // trail
+  if (sw.trail.length > 2 && sw.speed > H * 0.7) {
+    const a = clamp((sw.speed - H * 0.7) / (H * 2), 0.08, 0.45);
+    ctx.fillStyle = fast ? `rgba(160,215,255,${a})` : `rgba(220,230,255,${a * 0.6})`;
+    ctx.beginPath();
+    sw.trail.forEach((p, i) => i ? ctx.lineTo(p.tx, p.ty) : ctx.moveTo(p.tx, p.ty));
+    for (let i = sw.trail.length - 1; i >= 0; i--) ctx.lineTo(sw.trail[i].mx, sw.trail[i].my);
+    ctx.closePath(); ctx.fill();
+  }
+  ctx.save();
+  if (fast) { ctx.shadowColor = "rgba(140,200,255,.9)"; ctx.shadowBlur = 25; }
+  // blade
+  const g = ctx.createLinearGradient(bx + nx * w, by + ny * w, bx - nx * w, by - ny * w);
+  g.addColorStop(0, "#ffffff"); g.addColorStop(0.45, "#c7d0dc"); g.addColorStop(0.55, "#8a94a3"); g.addColorStop(1, "#5d6675");
+  ctx.fillStyle = g; ctx.strokeStyle = "#2a2f36"; ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.moveTo(bx + nx * w, by + ny * w);
+  ctx.lineTo(tx - dx * w * 3 + nx * w * 0.85, ty - dy * w * 3 + ny * w * 0.85);
+  ctx.lineTo(tx, ty);
+  ctx.lineTo(tx - dx * w * 3 - nx * w * 0.85, ty - dy * w * 3 - ny * w * 0.85);
+  ctx.lineTo(bx - nx * w, by - ny * w);
+  ctx.closePath(); ctx.fill(); ctx.stroke();
+  ctx.restore();
+  // fuller
+  ctx.strokeStyle = "rgba(60,70,85,.7)"; ctx.lineWidth = w * 0.35; ctx.lineCap = "round";
+  ctx.beginPath(); ctx.moveTo(bx + dx * w * 2, by + dy * w * 2); ctx.lineTo(bx + dx * len * 0.7, by + dy * len * 0.7); ctx.stroke();
+  // grip
+  const gl = len * 0.13;
+  ctx.strokeStyle = "#4a2a14"; ctx.lineWidth = w * 1.4;
+  ctx.beginPath(); ctx.moveTo(bx, by); ctx.lineTo(bx - dx * gl, by - dy * gl); ctx.stroke();
+  // crossguard
+  ctx.strokeStyle = "#c9a13a"; ctx.lineWidth = w * 1.1;
+  ctx.beginPath(); ctx.moveTo(bx + nx * w * 4.5, by + ny * w * 4.5); ctx.lineTo(bx - nx * w * 4.5, by - ny * w * 4.5); ctx.stroke();
+  // pommel
+  ctx.fillStyle = "#c9a13a";
+  ctx.beginPath(); ctx.arc(bx - dx * gl, by - dy * gl, w * 1.2, 0, Math.PI * 2); ctx.fill();
+}
+
+function drawKnight(k) {
+  const s = k.r, fl = k.flash > 0;
+  const c = (col) => fl ? "#ffffff" : col;
+  ctx.save();
+  ctx.translate(k.x, k.y);
+  // shadow
+  ctx.fillStyle = "rgba(0,0,0,.35)";
+  ctx.beginPath(); ctx.ellipse(0, s * 1.15, s * 0.75, s * 0.18, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.scale(k.face, 1);
+  const bob = Math.abs(Math.sin(k.walk)) * s * 0.06;
+  ctx.translate(0, -bob);
+  // legs
+  ctx.strokeStyle = c("#5c636c"); ctx.lineWidth = s * 0.22; ctx.lineCap = "round";
+  const sw = Math.sin(k.walk) * 0.45;
+  for (const [ox, ph] of [[-0.18, 1], [0.18, -1]]) {
+    ctx.beginPath(); ctx.moveTo(s * ox, s * 0.45);
+    ctx.lineTo(s * ox + Math.sin(sw * ph) * s * 0.55, s * 0.45 + Math.cos(sw * ph) * s * 0.6); ctx.stroke();
+  }
+  // back arm + shield
+  ctx.fillStyle = c(k.heavy ? "#b8902e" : "#6e4a26"); ctx.strokeStyle = "#1c1c1c"; ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(s * 0.3, -s * 0.25); ctx.lineTo(s * 0.8, -s * 0.25); ctx.lineTo(s * 0.8, s * 0.2);
+  ctx.quadraticCurveTo(s * 0.8, s * 0.55, s * 0.55, s * 0.65); ctx.quadraticCurveTo(s * 0.3, s * 0.55, s * 0.3, s * 0.2);
+  ctx.closePath(); ctx.fill(); ctx.stroke();
+  ctx.fillStyle = c("#d8d8d8");
+  ctx.fillRect(s * 0.52, -s * 0.2, s * 0.06, s * 0.6); ctx.fillRect(s * 0.36, -s * 0.02, s * 0.38, s * 0.06);
+  // body
+  ctx.fillStyle = c("#8d959f"); rrect(-s * 0.45, -s * 0.32, s * 0.85, s * 0.85, s * 0.12); ctx.fill(); ctx.stroke();
+  ctx.fillStyle = c(k.color); rrect(-s * 0.25, -s * 0.3, s * 0.45, s * 0.85, s * 0.05); ctx.fill();
+  if (k.heavy) { ctx.fillStyle = c("#c9a13a"); ctx.fillRect(-s * 0.45, s * 0.3, s * 0.85, s * 0.08); }
+  // helmet
+  ctx.fillStyle = c("#aeb6c0"); rrect(-s * 0.35, -s * 1.0, s * 0.68, s * 0.72, [s * 0.3, s * 0.3, s * 0.08, s * 0.08]); ctx.fill(); ctx.stroke();
+  ctx.fillStyle = "#0d0f12"; ctx.fillRect(-s * 0.05, -s * 0.74, s * 0.38, s * 0.08);
+  ctx.fillStyle = c(k.heavy ? "#c9a13a" : k.color);
+  ctx.beginPath(); ctx.moveTo(-s * 0.05, -s * 1.0); ctx.quadraticCurveTo(-s * 0.45, -s * 1.35, -s * 0.6, -s * 1.0);
+  ctx.quadraticCurveTo(-s * 0.3, -s * 1.1, -s * 0.12, -s * 0.95); ctx.fill();
+  // sword arm (raised during wind-up)
+  const wp = k.wind > 0 ? clamp(k.wind / k.windT, 0, 1) : 0;
+  const ang = lerp(0.6, -2.3, wp);
+  ctx.save(); ctx.translate(-s * 0.3, -s * 0.15); ctx.rotate(ang);
+  ctx.strokeStyle = c("#7a828c"); ctx.lineWidth = s * 0.16;
+  ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(s * 0.4, 0); ctx.stroke();
+  ctx.strokeStyle = c("#dfe4ea"); ctx.lineWidth = s * 0.09;
+  ctx.beginPath(); ctx.moveTo(s * 0.45, 0); ctx.lineTo(s * 1.3, 0); ctx.stroke();
+  ctx.strokeStyle = c("#c9a13a"); ctx.lineWidth = s * 0.07;
+  ctx.beginPath(); ctx.moveTo(s * 0.45, -s * 0.15); ctx.lineTo(s * 0.45, s * 0.15); ctx.stroke();
+  ctx.restore();
+  ctx.restore();
+  // wind-up warning + heavy hp pips
+  if (wp > 0.3) {
+    ctx.fillStyle = `rgba(255,60,40,${wp})`; ctx.font = `bold ${Math.round(s * 0.7)}px Georgia`; ctx.textAlign = "center";
+    ctx.fillText("!", k.x, k.y - s * 1.45);
+  }
+  if (k.maxHp > 1) {
+    for (let i = 0; i < k.maxHp; i++) {
+      ctx.fillStyle = i < k.hp ? "#e8c56a" : "rgba(255,255,255,.2)";
+      ctx.fillRect(k.x - s * 0.5 + i * s * 0.36, k.y - s * 1.25, s * 0.28, s * 0.08);
+    }
+  }
+}
+
+function drawDebris(d) {
+  ctx.save(); ctx.globalAlpha = clamp(d.life, 0, 1);
+  ctx.translate(d.x, d.y); ctx.rotate(d.rot);
+  ctx.fillStyle = d.color; ctx.strokeStyle = "#1c1c1c"; ctx.lineWidth = 2;
+  if (d.type === "helm") { rrect(-d.w / 2, -d.h / 2, d.w, d.h, [d.w * 0.4, d.w * 0.4, 3, 3]); ctx.fill(); ctx.stroke(); ctx.fillStyle = "#0d0f12"; ctx.fillRect(-d.w * 0.1, -d.h * 0.1, d.w * 0.55, d.h * 0.12); }
+  else { rrect(-d.w / 2, -d.h / 2, d.w, d.h, 3); ctx.fill(); ctx.stroke(); }
+  ctx.restore();
+}
+
+function text(str, x, y, size, color, align = "center") {
+  ctx.font = `bold ${size}px Georgia`; ctx.textAlign = align; ctx.textBaseline = "middle";
+  ctx.lineWidth = Math.max(3, size * 0.12); ctx.strokeStyle = "rgba(0,0,0,.85)";
+  ctx.strokeText(str, x, y); ctx.fillStyle = color; ctx.fillText(str, x, y);
+}
+
+function drawHUD(now) {
+  const u = H / 720;
+  text("SCORE " + score, 24 * u, 36 * u, 30 * u, "#f3e9d2", "left");
+  text("BEST " + best, 24 * u, 70 * u, 18 * u, "#c8b88f", "left");
+  if (state === "play") text("WAVE " + wave, W / 2, 36 * u, 26 * u, "#e8c56a");
+  // hp bar
+  const bw = 260 * u, bh = 20 * u, bx = W - bw - 24 * u, by = 26 * u;
+  ctx.fillStyle = "rgba(0,0,0,.6)"; ctx.fillRect(bx - 3, by - 3, bw + 6, bh + 6);
+  ctx.fillStyle = "#3a0d0d"; ctx.fillRect(bx, by, bw, bh);
+  ctx.fillStyle = player.hp > 3 ? "#c0392b" : "#ff5a3c"; ctx.fillRect(bx, by, bw * player.hp / player.maxHp, bh);
+  text("HP", bx - 22 * u, by + bh / 2, 18 * u, "#f3e9d2");
+  if (combo > 1 && now - lastKill < 1500) text("COMBO x" + combo, W - 24 * u, 80 * u, 26 * u, "#8fd3ff", "right");
+  if (!hasPose && !mouseMode && state !== "menu") text("Can't see you: step back into view", W / 2, H - 40 * u, 24 * u, "#ffb08f");
+}
+
+function drawCenterPrompts() {
+  const u = H / 720;
+  if (state === "ready") {
+    text("BLADE ARMS", W / 2, H * 0.3, 70 * u, "#e8c56a");
+    text("Raise both hands above your head to begin", W / 2, H * 0.3 + 70 * u, 26 * u, "#f3e9d2");
+    text("(or press Space)", W / 2, H * 0.3 + 108 * u, 18 * u, "#c8b88f");
+  } else if (state === "over") {
+    ctx.fillStyle = "rgba(40,0,0,.45)"; ctx.fillRect(0, 0, W, H);
+    text("YOU HAVE FALLEN", W / 2, H * 0.3, 64 * u, "#ff6b4a");
+    text(`Score ${score}  ·  Wave ${wave}  ·  Best ${best}`, W / 2, H * 0.3 + 66 * u, 26 * u, "#f3e9d2");
+    text("Raise both hands to fight again (or press Space)", W / 2, H * 0.3 + 108 * u, 20 * u, "#c8b88f");
+  }
+  if (handsT > 0 && sm[0]) {
+    ctx.strokeStyle = "#e8c56a"; ctx.lineWidth = 8 * u;
+    ctx.beginPath(); ctx.arc(W / 2, H * 0.62, 40 * u, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * handsT); ctx.stroke();
+  }
+  if (banner) {
+    const a = clamp(banner.t, 0, 1);
+    ctx.globalAlpha = a; text(banner.text, W / 2, H * 0.4, 90 * u, "#e8c56a"); ctx.globalAlpha = 1;
+  }
+}
+
+function render(now) {
+  ctx.save();
+  if (shake > 0) ctx.translate(rand(-shake, shake), rand(-shake, shake));
+  ctx.fillStyle = "#0b0b10"; ctx.fillRect(-20, -20, W + 40, H + 40);
+  if (video.readyState >= 2) {
+    const m = coverMap();
+    ctx.save(); ctx.translate(W, 0); ctx.scale(-1, 1);
+    ctx.filter = "brightness(0.62) saturate(0.75) sepia(0.25)";
+    ctx.drawImage(video, m.ox, m.oy, m.dw, m.dh);
+    ctx.restore(); ctx.filter = "none";
+  }
+  const behind = knights.filter(k => k.y < player.y).sort((a, b) => a.y - b.y);
+  const front = knights.filter(k => k.y >= player.y).sort((a, b) => a.y - b.y);
+  behind.forEach(drawKnight);
+  drawPlayerArmor();
+  front.forEach(drawKnight);
+  swords.forEach(s => s.active && drawSword(s));
+  debris.forEach(drawDebris);
+  ctx.lineCap = "round";
+  for (const p of sparks) {
+    ctx.strokeStyle = `rgba(255,${180 + Math.random() * 60 | 0},90,${clamp(p.life / p.max, 0, 1)})`;
+    ctx.lineWidth = 3; ctx.beginPath(); ctx.moveTo(p.x, p.y); ctx.lineTo(p.x - p.vx * 0.03, p.y - p.vy * 0.03); ctx.stroke();
+  }
+  for (const p of popups) { ctx.globalAlpha = clamp(p.t * 1.5, 0, 1); text(p.text, p.x, p.y, 26 * H / 720, "#ffe08a"); }
+  ctx.globalAlpha = 1;
+  ctx.restore();
+  if (player.hurt > 0) {
+    const g = ctx.createRadialGradient(W / 2, H / 2, H * 0.3, W / 2, H / 2, H * 0.9);
+    g.addColorStop(0, "rgba(200,0,0,0)"); g.addColorStop(1, `rgba(200,0,0,${player.hurt})`);
+    ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  }
+  if (state !== "menu") { drawHUD(now); drawCenterPrompts(); }
+}
+
+// ---------- main loop ----------
+let last = performance.now(), lastVideoTime = -1, lastPoseT = 0;
+function loop(now) {
+  const dt = Math.min(0.05, (now - last) / 1000); last = now;
+  if (landmarker && video.readyState >= 2 && video.currentTime !== lastVideoTime) {
+    lastVideoTime = video.currentTime;
+    const res = landmarker.detectForVideo(video, now);
+    if (updatePose(res, now)) {
+      const pdt = lastPoseT ? (now - lastPoseT) / 1000 : 1 / 30; lastPoseT = now;
+      updateSwords(pdt, now);
+      if (state === "play") swords.forEach(s => s.active && swordHits(s));
+    }
+  }
+  if (now - poseSeenAt > 400 && hasPose) { hasPose = false; swords.forEach(s => { s.active = false; s.trail.length = 0; }); }
+  updatePlayerBody();
+  if (mouseMode) { updateMouseSword(dt, now); if (state === "play") swordHits(swords[0]); }
+  if (state === "play") updateGame(dt);
+  updateFx(dt);
+  handsUpCheck(dt);
+  render(now);
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+
+document.getElementById("mouseplay").addEventListener("click", (e) => {
+  e.preventDefault(); initAudio(); mouseMode = true;
+  overlay.classList.add("hidden"); startGame();
+});
+
+addEventListener("keydown", (e) => {
+  if (e.code === "Space" && (state === "ready" || state === "over")) { e.preventDefault(); initAudio(); startGame(); }
+});
+
+// Ask for the camera as soon as the page opens, so the browser shows its permission prompt right away.
+let camReady = false, booting = false;
+function cameraHelp(err) {
+  const name = err && err.name;
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia)
+    return "This page can't use the camera here. Open it from its link or with \"Play Blade Arms.bat\" (http://localhost:5178), not by opening index.html directly.";
+  if (name === "NotAllowedError" || name === "SecurityError")
+    return "Camera access is blocked. Click the camera or lock icon at the left of the address bar, set Camera to Allow, then press Retry. No prompt at all? Check Windows Settings > Privacy & security > Camera and allow your browser.";
+  if (name === "NotFoundError" || name === "OverconstrainedError")
+    return "No camera was found. Plug in a webcam, then press Retry.";
+  if (name === "NotReadableError" || name === "AbortError")
+    return "The camera is busy or failed to start. Close other apps using it (Zoom, Discord, OBS, Teams, the Camera app), then press Retry.";
+  return "Couldn't start: " + (err && err.message ? err.message : err) + ". Check your internet connection (the body tracking model downloads on first run), then press Retry.";
+}
+async function boot() {
+  if (booting || camReady) return;
+  booting = true; startBtn.disabled = true; statusEl.className = "";
+  try {
+    statusEl.textContent = "Waiting for camera permission… allow it in the browser prompt.";
+    if (!video.srcObject) await startCamera();
+    statusEl.textContent = "Camera on. Loading body tracking model…";
+    if (!landmarker) await loadModel();
+    camReady = true;
+    statusEl.textContent = "Camera ready. Step back so it sees you from head to waist.";
+    startBtn.textContent = "FIGHT!";
+  } catch (err) {
+    console.error(err);
+    statusEl.className = "err";
+    statusEl.textContent = cameraHelp(err);
+    startBtn.textContent = "Retry camera";
+    document.getElementById("mouseplay").style.display = "";
+  } finally {
+    booting = false; startBtn.disabled = false;
+  }
+}
+startBtn.textContent = "Starting…";
+startBtn.addEventListener("click", () => {
+  initAudio();
+  if (!camReady) { boot(); return; }
+  mouseMode = false;
+  overlay.classList.add("hidden");
+  state = "ready";
+});
+boot();
+</script>
+</body>
+</html>
